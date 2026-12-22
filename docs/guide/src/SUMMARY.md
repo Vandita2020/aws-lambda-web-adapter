@@ -26,6 +26,7 @@
 - [SnapStart](./features/snapstart.md)
 - [Graceful Shutdown](./features/graceful-shutdown.md)
 - [Base Path Removal](./features/base-path-removal.md)
+- [Request Paths](./features/request-paths.md)
 - [Authorization Header](./features/authorization-header.md)
 - [Error Status Codes](./features/error-status-codes.md)
 - [Request Interception](./features/request-interception.md)

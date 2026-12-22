@@ -88,6 +88,19 @@ The readiness check port/path and traffic port can be configured using environme
 
 👉 [Detailed configuration docs](https://aws.github.io/aws-lambda-web-adapter/configuration/environment-variables.html)
 
+### Request paths
+The adapter forwards the request path to your application as it arrives in the Lambda
+event, percent-encoding only characters that a URL path cannot contain. It never
+resolves `.` or `..` segments or turns `\` into `/`, so your application serves the
+route that API Gateway or ALB routed and authorized.
+
+Requests whose path has a `.` or `..` segment or a backslash, as received or after
+one round of percent-decoding (for example `/public/%2e%2e/admin` or
+`/public/..%5cadmin`), get `400 Bad Request` and are never forwarded. So do paths
+with a raw tab, line feed or carriage return, which URL parsers drop. Many web
+frameworks resolve such paths to a different route, which would let a caller reach a
+route that the front end protects. See [Request Paths](https://aws.github.io/aws-lambda-web-adapter/features/request-paths.html).
+
 ### SnapStart support
 
 When your function uses [Lambda SnapStart](https://docs.aws.amazon.com/lambda/latest/dg/snapstart.html),
