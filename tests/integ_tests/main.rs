@@ -1028,6 +1028,64 @@ async fn test_http_context_multi_headers() {
 }
 
 #[tokio::test]
+async fn test_http_context_underscore_headers_removed() {
+    // Start app server
+    let app_server = MockServer::start();
+
+    // The app must receive only the adapter's own context headers. Underscore
+    // spellings map to the same CGI variable on some servers, so they must not
+    // reach the app, and neither may a client-sent tenant id.
+    let test_endpoint = app_server.mock(|when, then| {
+        when.method(GET)
+            .path("/")
+            .is_true(|req| {
+                let removed = [
+                    "x_amzn_request_context",
+                    "x_amzn_lambda_context",
+                    "x_amz_tenant_id",
+                    "x-amz-tenant-id",
+                ];
+                !req.headers()
+                    .iter()
+                    .any(|(key, value)| removed.contains(&key.as_str()) || value.as_bytes() == b"header_from_client")
+            })
+            .header_exists("x-amzn-lambda-context")
+            .header_exists("x-amzn-request-context");
+        then.status(200).body("OK");
+    });
+
+    // Initialize adapter and do readiness check
+    let mut adapter = Adapter::new(&AdapterOptions {
+        host: app_server.host(),
+        port: app_server.port().to_string(),
+        readiness_check_port: app_server.port().to_string(),
+        readiness_check_path: "/healthcheck".to_string(),
+        ..Default::default()
+    })
+    .expect("Failed to create adapter");
+
+    // Prepare request
+    let req = LambdaEventBuilder::new()
+        .with_path("/")
+        .with_header("x-amzn-request-context", "header_from_client")
+        .with_header("x_amzn_request_context", "header_from_client")
+        .with_header("x_amzn_lambda_context", "header_from_client")
+        .with_header("x-amz-tenant-id", "header_from_client")
+        .with_header("x_amz_tenant_id", "header_from_client")
+        .build();
+
+    let mut request = Request::from(req);
+    add_lambda_context_to_request(&mut request);
+
+    // Call the adapter service with request
+    let response = adapter.call(request).await.expect("Request failed");
+
+    // Assert endpoint was called once
+    test_endpoint.assert();
+    assert_eq!(200, response.status());
+}
+
+#[tokio::test]
 async fn test_http_base_path_stripping() {
     // Start app server
     let app_server = MockServer::start();
