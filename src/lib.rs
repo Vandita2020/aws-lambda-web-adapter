@@ -559,6 +559,43 @@ fn strip_forbidden_header_bytes(s: &str) -> Cow<'_, [u8]> {
     }
 }
 
+/// Headers that the adapter sets itself from the Lambda invocation. The web
+/// app may trust them, so a client must never be able to supply them.
+const ADAPTER_SET_HEADERS: [&str; 3] = ["x-amzn-request-context", "x-amzn-lambda-context", "x-amz-tenant-id"];
+
+/// Returns `true` if `name` matches one of [`ADAPTER_SET_HEADERS`], ignoring
+/// ASCII case and treating `_` as `-`.
+///
+/// Many app servers expose request headers as CGI-style variables
+/// (`HTTP_X_AMZN_REQUEST_CONTEXT`), which maps `x_amzn_request_context` and
+/// `x-amzn-request-context` to the same name. Matching only the exact
+/// spelling would let a client send the underscore form and have it replace
+/// the value the adapter set.
+fn is_adapter_set_header(name: &str) -> bool {
+    ADAPTER_SET_HEADERS.iter().any(|reserved| {
+        reserved.len() == name.len()
+            && reserved
+                .bytes()
+                .zip(name.bytes())
+                .all(|(r, n)| r == if n == b'_' { b'-' } else { n.to_ascii_lowercase() })
+    })
+}
+
+/// Removes every client-sent header that matches one of
+/// [`ADAPTER_SET_HEADERS`] (see [`is_adapter_set_header`]), so that the only
+/// copies the app receives are the ones the adapter sets afterwards.
+fn remove_adapter_set_headers(headers: &mut http::HeaderMap) {
+    let spoofed: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| is_adapter_set_header(name.as_str()))
+        .cloned()
+        .collect();
+    for name in spoofed {
+        tracing::debug!(header = %name, "removing client-supplied copy of adapter-set header");
+        headers.remove(&name);
+    }
+}
+
 /// Percent-decode `input` a single pass. Returns `None` if a `%` escape is
 /// malformed (not followed by two hex digits) — the caller treats a decode
 /// failure as an ambiguous input and fails closed.
@@ -1511,7 +1548,9 @@ impl Adapter<HttpConnector, Body> {
     /// This method:
     /// 1. Checks readiness if async_init is enabled and app wasn't ready at init
     /// 2. Transforms the Lambda event into an HTTP request
-    /// 3. Adds Lambda context headers (`x-amzn-request-context`, `x-amzn-lambda-context`)
+    /// 3. Removes client-sent copies of the adapter-set headers, then adds the Lambda
+    ///    context headers (`x-amzn-request-context`, `x-amzn-lambda-context`, and
+    ///    `x-amz-tenant-id` when the invocation has a tenant ID)
     /// 4. Strips the base path if configured
     /// 5. Forwards the request to the web application
     /// 6. Returns the response (or error if status code is in error_status_codes)
@@ -1587,6 +1626,12 @@ impl Adapter<HttpConnector, Body> {
         }
 
         let mut req_headers = parts.headers;
+
+        // Drop any client-sent copy of the headers set below, including spellings
+        // that differ only by `_` vs `-`. Without this, a client could send
+        // `x_amzn_request_context` or `x-amz-tenant-id` and have the app read it
+        // as if the adapter had set it.
+        remove_adapter_set_headers(&mut req_headers);
 
         // include request context in http header "x-amzn-request-context"
         req_headers.insert(
@@ -2517,6 +2562,143 @@ mod tests {
 
         let response = adapter.fetch_response(request).await.expect("Request failed");
         assert_eq!(200, response.status().as_u16());
+    }
+
+    #[test]
+    fn test_is_adapter_set_header() {
+        for name in [
+            "x-amzn-request-context",
+            "x_amzn_request_context",
+            "X_Amzn_Request_Context",
+            "x-amzn_request-context",
+            "x-amzn-lambda-context",
+            "x_amzn_lambda_context",
+            "x-amz-tenant-id",
+            "x_amz_tenant_id",
+            "X-Amz-Tenant_Id",
+        ] {
+            assert!(is_adapter_set_header(name), "{name} should match");
+        }
+        for name in [
+            "x-amzn-request-contexts",
+            "x-amzn-request-contex",
+            "x-amzn-requestcontext",
+            "x.amzn.request.context",
+            "x-amz-tenant",
+            "x_custom_header",
+            "authorization",
+        ] {
+            assert!(!is_adapter_set_header(name), "{name} should not match");
+        }
+    }
+
+    /// Builds an ALB request for `/hello` carrying the given client headers.
+    fn alb_request_with_headers(headers: &[(&'static str, &'static str)]) -> Request {
+        let alb_req = lambda_http::request::LambdaRequest::Alb({
+            let mut req = lambda_http::aws_lambda_events::alb::AlbTargetGroupRequest::default();
+            req.http_method = Method::GET;
+            req.path = Some("/hello".into());
+            for (name, value) in headers {
+                req.headers
+                    .append(HeaderName::from_static(name), HeaderValue::from_static(value));
+            }
+            req
+        });
+        Request::from(alb_req)
+    }
+
+    /// Spoofed spellings of the adapter-set headers that a client might send.
+    const SPOOFED_HEADERS: [(&str, &str); 6] = [
+        ("x-amzn-request-context", "forged"),
+        ("x_amzn_request_context", "forged"),
+        ("x_amzn_lambda_context", "forged"),
+        ("x-amzn_lambda-context", "forged"),
+        ("x-amz-tenant-id", "forged-tenant"),
+        ("x_amz_tenant_id", "forged-tenant"),
+    ];
+
+    /// Returns `true` if any header on `req` other than the exact adapter spelling
+    /// is a copy of an adapter-set header, or any value is a forged one.
+    fn has_spoofed_header(req: &httpmock::HttpMockRequest) -> bool {
+        req.headers().iter().any(|(name, value)| {
+            let name = name.as_str();
+            (is_adapter_set_header(name) && !ADAPTER_SET_HEADERS.contains(&name))
+                || value.as_bytes() == b"forged"
+                || value.as_bytes() == b"forged-tenant"
+        })
+    }
+
+    #[tokio::test]
+    async fn test_client_copies_of_adapter_headers_are_removed() {
+        let app_server = MockServer::start();
+        let hello = app_server.mock(|when, then| {
+            when.method(GET)
+                .path("/hello")
+                .is_true(|req| !has_spoofed_header(req))
+                // No tenant on the invocation, so the app must not see a tenant header.
+                .is_true(|req| !req.headers().iter().any(|(k, _)| k == "x-amz-tenant-id"))
+                .is_true(|req| {
+                    let count = |name: &str| req.headers().iter().filter(|(k, _)| k.as_str() == name).count();
+                    count("x-amzn-request-context") == 1 && count("x-amzn-lambda-context") == 1
+                })
+                // Unrelated headers, including ones with underscores, are untouched.
+                .header("x_custom_header", "kept");
+            then.status(200).body("OK");
+        });
+
+        let options = AdapterOptions {
+            host: app_server.host(),
+            port: app_server.port().to_string(),
+            readiness_check_port: app_server.port().to_string(),
+            readiness_check_path: "/".to_string(),
+            ..Default::default()
+        };
+        let adapter = Adapter::new(&options).expect("Failed to create adapter");
+
+        let mut headers = SPOOFED_HEADERS.to_vec();
+        headers.push(("x_custom_header", "kept"));
+        let mut request = alb_request_with_headers(&headers);
+        request.extensions_mut().insert(make_lambda_context(None));
+
+        let response = adapter.fetch_response(request).await.expect("Request failed");
+        assert_eq!(200, response.status().as_u16());
+        hello.assert();
+    }
+
+    #[tokio::test]
+    async fn test_client_tenant_id_replaced_by_invocation_tenant() {
+        let app_server = MockServer::start();
+        let hello = app_server.mock(|when, then| {
+            when.method(GET)
+                .path("/hello")
+                .is_true(|req| !has_spoofed_header(req))
+                .is_true(|req| {
+                    let values: Vec<_> = req
+                        .headers()
+                        .iter()
+                        .filter(|(k, _)| k.as_str() == "x-amz-tenant-id")
+                        .map(|(_, v)| v.as_bytes().to_vec())
+                        .collect();
+                    values == vec![b"tenant-abc".to_vec()]
+                });
+            then.status(200).body("OK");
+        });
+
+        let options = AdapterOptions {
+            host: app_server.host(),
+            port: app_server.port().to_string(),
+            readiness_check_port: app_server.port().to_string(),
+            readiness_check_path: "/".to_string(),
+            ..Default::default()
+        };
+        let adapter = Adapter::new(&options).expect("Failed to create adapter");
+
+        let mut request = alb_request_with_headers(&SPOOFED_HEADERS);
+        request.extensions_mut().insert(make_lambda_context(Some("tenant-abc")));
+
+        let response = adapter.fetch_response(request).await.expect("Request failed");
+        assert_eq!(200, response.status().as_u16());
+        hello.assert();
     }
 
     #[test]

@@ -8,6 +8,8 @@ API Gateway sends metadata (requestId, requestTime, apiId, identity, authorizer)
 
 The identity and authorizer fields are particularly useful for client authorization.
 
+Before it sets these headers, the adapter removes any `x-amzn-request-context` or `x-amzn-lambda-context` header sent by the client, including spellings that use `_` in place of `-` (such as `x_amzn_request_context`). Some application servers map both spellings to the same variable (`HTTP_X_AMZN_REQUEST_CONTEXT`), so this keeps a client from replacing the adapter's values.
+
 ```javascript
 // Express.js example
 app.get('/', (req, res) => {
