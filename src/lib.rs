@@ -759,6 +759,94 @@ fn matches_any_hook_path(wants: &[&Option<Vec<String>>], outbound_request_path: 
     wants.iter().any(|w| w.as_ref().is_some_and(|want| want == &got))
 }
 
+/// Percent-decodes `input` a single pass into raw bytes, keeping a malformed `%`
+/// escape as literal bytes.
+///
+/// Unlike [`percent_decode_once`] this never fails, so the request-path checks
+/// below have no undecidable input that could slip through them.
+fn percent_decode_lenient(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let hex = |i: usize| bytes.get(i).and_then(|&b| (b as char).to_digit(16));
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let (Some(h), Some(l)) = (hex(i + 1), hex(i + 2)) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// True if a web framework could resolve `path` to a different route than the one
+/// the front end (API Gateway, ALB) routed and authorized it as.
+///
+/// That is the case when, after percent-decoding once (as a framework's router
+/// does), the path contains a backslash or a `.` / `..` segment. Frameworks commonly
+/// resolve dot segments after decoding, and WHATWG URL parsing treats `\` as `/`
+/// for `http`. So `/public/%2e%2e/admin` or `/public/..%5cadmin` could be authorized
+/// at the edge as a `/public/...` route and served as `/admin`. No legitimate
+/// request needs such a path, so the adapter refuses it instead of guessing.
+///
+/// A segment is classified after dropping everything from its first `;`, because
+/// servlet containers and Spring MVC strip path parameters before resolving `..`
+/// (`/public/..;x=1/admin` reaches `/admin` there), and after removing ASCII
+/// control bytes, because WHATWG URL parsing drops tab, LF and CR anywhere in its
+/// input (`.%0a.` parses as `..`). Both only widen what is refused.
+fn has_ambiguous_path_segment(path: &str) -> bool {
+    let decoded = percent_decode_lenient(path);
+    if decoded.contains(&b'\\') {
+        return true;
+    }
+    decoded.split(|&b| b == b'/').any(|segment| {
+        let segment = segment.split(|&b| b == b';').next().unwrap_or(segment);
+        let mut dots = 0;
+        for &b in segment {
+            match b {
+                b'.' => dots += 1,
+                b if b.is_ascii_control() => {}
+                _ => return false,
+            }
+        }
+        dots == 1 || dots == 2
+    })
+}
+
+/// True if `outbound` (the path `Url::set_path` produced) is `received` with only
+/// percent-encoding added.
+///
+/// For the `http` scheme `set_path` also normalizes the path the WHATWG way: it
+/// resolves `.` / `..` segments (including `%2e` spellings), rewrites `\` to `/`, and
+/// drops tab, LF and CR. Any of those makes the app serve a different route from
+/// the one the front end authorized. Encoding only adds `%XX` escapes and leaves
+/// existing escapes alone, so decoding both sides once and comparing catches every
+/// other change, including ones [`has_ambiguous_path_segment`] doesn't anticipate.
+/// The leading `/` that `set_path` adds to a relative path is not a rewrite.
+fn set_path_only_encoded(received: &str, outbound: &str) -> bool {
+    let mut expected = Vec::with_capacity(received.len() + 1);
+    if !received.starts_with('/') {
+        expected.push(b'/');
+    }
+    expected.extend(percent_decode_lenient(received));
+    percent_decode_lenient(outbound) == expected
+}
+
+/// The empty `400 Bad Request` the adapter returns for a request path it refuses to
+/// forward (see [`has_ambiguous_path_segment`] and [`set_path_only_encoded`]).
+fn bad_request_path_response(path: &str) -> Result<Response<BoxBody<Bytes, Error>>, Error> {
+    // Debug formatting escapes control characters, so the attacker-chosen path
+    // cannot forge log lines.
+    tracing::warn!(path = ?path, "rejecting request with an ambiguous path");
+    Ok(Response::builder()
+        .status(StatusCode::BAD_REQUEST)
+        .body(Empty::<Bytes>::new().map_err(Error::from).boxed())?)
+}
+
 /// The Lambda Web Adapter.
 ///
 /// This is the main struct that handles forwarding Lambda events to your web application.
@@ -1512,7 +1600,9 @@ impl Adapter<HttpConnector, Body> {
     /// 1. Checks readiness if async_init is enabled and app wasn't ready at init
     /// 2. Transforms the Lambda event into an HTTP request
     /// 3. Adds Lambda context headers (`x-amzn-request-context`, `x-amzn-lambda-context`)
-    /// 4. Strips the base path if configured
+    /// 4. Strips the base path if configured, and answers `400 Bad Request` without
+    ///    forwarding if the path is ambiguous (a `.`/`..` segment or backslash, or any
+    ///    path the outbound URL would normalize)
     /// 5. Forwards the request to the web application
     /// 6. Returns the response (or error if status code is in error_status_codes)
     async fn fetch_response(&self, event: Request) -> Result<Response<BoxBody<Bytes, Error>>, Error> {
@@ -1546,8 +1636,14 @@ impl Adapter<HttpConnector, Body> {
             }
         }
 
-        if matches!(request_context, RequestContext::PassThrough) && parts.method == Method::POST {
+        // The app must serve the same route the front end routed and authorized, so a
+        // request path is forwarded as received (only percent-encoded) or not at all.
+        // The pass-through path is operator configuration, not request input.
+        let pass_through = matches!(request_context, RequestContext::PassThrough) && parts.method == Method::POST;
+        if pass_through {
             path = self.pass_through_path.as_str();
+        } else if has_ambiguous_path_segment(path) {
+            return bad_request_path_response(path);
         }
 
         // Block external traffic to the SnapStart hook paths. These routes are
@@ -1555,17 +1651,23 @@ impl Adapter<HttpConnector, Body> {
         // (which target `domain` directly and never reach this function).
         //
         // Build the outbound app URL FIRST, then run the guard against the exact
-        // path that will be sent (`app_url.path()`). `Url::set_path` applies the
-        // WHATWG normalization the request actually carries — e.g. for the `http`
-        // scheme it rewrites `\` to `/` and resolves `.`/`..` — so guarding on the
-        // raw event path could diverge from what the app receives (a `\` spelling
-        // would sail past a raw-path guard yet reach the hook route). Guarding on
-        // `app_url.path()` makes the guard structurally incapable of that
-        // divergence; `matches_hook_path` still layers percent-decode / case-fold /
+        // path that will be sent (`app_url.path()`). For the `http` scheme
+        // `Url::set_path` applies WHATWG normalization (it rewrites `\` to `/` and
+        // resolves `.`/`..`); a request path it would rewrite is refused with 400
+        // just below, but guarding on `app_url.path()` keeps the guard structurally
+        // incapable of diverging from what the app receives, whatever the source of
+        // the path. `matches_hook_path` still layers percent-decode / case-fold /
         // empty-segment collapse on top, for the spellings the app router (not
         // `Url`) resolves.
         let mut app_url = self.domain.clone();
         app_url.set_path(path);
+
+        // `has_ambiguous_path_segment` already refused the dot-segment and backslash
+        // spellings `set_path` would resolve; this catches any other rewrite (such as
+        // a dropped tab or newline), so a forwarded request path is never normalized.
+        if !pass_through && !set_path_only_encoded(path, app_url.path()) {
+            return bad_request_path_response(path);
+        }
 
         // The match is strict: it canonicalizes the outbound path (percent-decode,
         // strip control bytes, collapse `//`/`.`/`..`, case-fold) so that every
@@ -2686,31 +2788,34 @@ mod tests {
 
     /// The guard must block the ENTIRE equivalence class of spellings that the
     /// downstream app router would resolve to the configured hook route — not just
-    /// the exact configured string. Each of these must yield 403 and never reach
-    /// the app.
+    /// the exact configured string. None of these may reach the app: most get the
+    /// guard's 403, and the dot-segment and backslash spellings are already refused
+    /// with 400 as ambiguous paths before the guard runs.
     #[tokio::test]
     async fn test_hook_guard_blocks_equivalence_class() {
+        const FORBIDDEN: StatusCode = StatusCode::FORBIDDEN;
+        const BAD_REQUEST: StatusCode = StatusCode::BAD_REQUEST;
         let blocked = [
-            "/snapstart/after",                // canonical
-            "snapstart/after",                 // missing leading slash (set_path still routes it)
-            "/snapstart/after/",               // trailing slash
-            "//snapstart//after",              // duplicate empty segments
-            "/snapstart/./after",              // dot segment
-            "/foo/../snapstart/after",         // parent segment resolves onto the hook
-            "/snapstart/%61fter",              // percent-encoded 'a'
-            "/SnapStart/After",                // case variance
-            "/snapstart/%2fafter",             // encoded slash decodes to '/' -> matches hook route
-            "/snapstart\\after",               // backslash: Url::set_path normalizes it to '/'
-            "/snapstart/after;x=1",            // matrix param: stripped by Spring MVC / servlet routing
-            "/snapstart/after;jsessionid=abc", // servlet session param variant
-            "/snapstart;a=b/after",            // matrix param on a non-terminal segment
-            "/snapstart/after%0A",             // trailing LF: Starlette `$` matches before `\n`
-            "/snapstart/after%0a",             // lowercase-encoded LF
-            "/snapstart/after%0d%0a",          // trailing CRLF
-            "/snapstart/after%00",             // trailing NUL
+            ("/snapstart/after", FORBIDDEN),                // canonical
+            ("snapstart/after", FORBIDDEN),                 // missing leading slash (set_path still routes it)
+            ("/snapstart/after/", FORBIDDEN),               // trailing slash
+            ("//snapstart//after", FORBIDDEN),              // duplicate empty segments
+            ("/snapstart/./after", BAD_REQUEST),            // dot segment: ambiguous path
+            ("/foo/../snapstart/after", BAD_REQUEST),       // parent segment: ambiguous path
+            ("/snapstart/%61fter", FORBIDDEN),              // percent-encoded 'a'
+            ("/SnapStart/After", FORBIDDEN),                // case variance
+            ("/snapstart/%2fafter", FORBIDDEN),             // encoded slash decodes to '/' -> matches hook route
+            ("/snapstart\\after", BAD_REQUEST),             // backslash: ambiguous path
+            ("/snapstart/after;x=1", FORBIDDEN),            // matrix param: stripped by Spring MVC / servlet routing
+            ("/snapstart/after;jsessionid=abc", FORBIDDEN), // servlet session param variant
+            ("/snapstart;a=b/after", FORBIDDEN),            // matrix param on a non-terminal segment
+            ("/snapstart/after%0A", FORBIDDEN),             // trailing LF: Starlette `$` matches before `\n`
+            ("/snapstart/after%0a", FORBIDDEN),             // lowercase-encoded LF
+            ("/snapstart/after%0d%0a", FORBIDDEN),          // trailing CRLF
+            ("/snapstart/after%00", FORBIDDEN),             // trailing NUL
         ];
 
-        for raw in blocked {
+        for (raw, expected) in blocked {
             let app_server = MockServer::start();
             // Match ANY path; if the guard fails open, this proves the app was hit.
             let hook = app_server.mock(|when, then| {
@@ -2732,8 +2837,8 @@ mod tests {
                 .expect("guard returns Ok response");
             assert_eq!(
                 response.status(),
-                StatusCode::FORBIDDEN,
-                "path {raw:?} must be blocked (403) by the strict guard"
+                expected,
+                "path {raw:?} must be blocked with {expected}"
             );
             hook.assert_calls(0);
         }
@@ -2818,6 +2923,262 @@ mod tests {
                 "base={base} req={req_path} should proxy to {expected}"
             );
             route.assert();
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Ambiguous request paths: refused with 400, never normalized and forwarded
+    // ---------------------------------------------------------------------
+
+    /// Build an API Gateway HTTP API (v2) GET request for an arbitrary raw path.
+    fn apigw_v2_request(raw_path: &str) -> Request {
+        let v2_req = lambda_http::request::LambdaRequest::ApiGatewayV2({
+            use lambda_http::aws_lambda_events::apigw::ApiGatewayV2httpRequest;
+            let mut req = ApiGatewayV2httpRequest::default();
+            req.raw_path = Some(raw_path.into());
+            req.request_context.http.method = Method::GET;
+            req
+        });
+        let mut request = Request::from(v2_req);
+        request.extensions_mut().insert(make_lambda_context(None));
+        request
+    }
+
+    /// Edge-authorization bypass: behind an HTTP API with an authorizer on
+    /// `/admin/{proxy+}` and none on `/public/{proxy+}`, the requests
+    /// `/public/..%5cadmin/users` and `/public/%252e%252e/admin/users` were routed as
+    /// public and then served as `/admin/users`, because `Url::set_path` resolved a
+    /// dot segment the edge never saw. The event carries those paths decoded once
+    /// (the first two cases below). Every spelling here must be refused, through
+    /// either event source, without reaching the app.
+    #[tokio::test]
+    async fn test_ambiguous_request_path_is_rejected_not_normalized() {
+        let rejected = [
+            "/public/..\\admin/users",    // `/public/..%5cadmin/users` decoded once
+            "/public/%2e%2e/admin/users", // `/public/%252e%252e/admin/users` decoded once
+            "/public/..%5cadmin/users",   // as sent: the app may decode `%5c` to `\`
+            "/public/.%2E/admin/users",   // mixed-case partial encoding
+            "/public/../admin/users",
+            "/public/./admin/users",
+            "/public/..%2fadmin/users",   // decodes to `../admin/users`
+            "/public/..;x=1/admin/users", // servlet routing drops `;x=1`, leaving `..`
+            "/public/.\n./admin/users",   // set_path drops the LF, leaving `..`
+            "/ad\nmin/users",             // set_path drops the LF, leaving `/admin/users`
+            "/ad\tmin/users",             // likewise for tab
+        ];
+        for raw in rejected {
+            for (source, request) in [
+                ("API Gateway v2", apigw_v2_request(raw)),
+                ("ALB", alb_request(Method::GET, raw)),
+            ] {
+                let app_server = MockServer::start();
+                let app = app_server.mock(|when, then| {
+                    when.any_request();
+                    then.status(200).body("reached the app");
+                });
+                let options = AdapterOptions {
+                    host: app_server.host(),
+                    port: app_server.port().to_string(),
+                    readiness_check_port: app_server.port().to_string(),
+                    readiness_check_path: "/".to_string(),
+                    ..Default::default()
+                };
+                let adapter = Adapter::new(&options).expect("Failed to create adapter");
+                let response = adapter
+                    .fetch_response(request)
+                    .await
+                    .expect("a rejected path is an Ok 400 response");
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{source}: path {raw:?} must be rejected"
+                );
+                app.assert_calls(0);
+            }
+        }
+    }
+
+    /// The check runs on the path the app would receive, after the base path is
+    /// stripped.
+    #[tokio::test]
+    async fn test_ambiguous_request_path_is_rejected_after_base_path_strip() {
+        for raw in ["/prod/public/%2e%2e/admin/users", "/prod/..", "/prod/..\\admin"] {
+            let app_server = MockServer::start();
+            let app = app_server.mock(|when, then| {
+                when.any_request();
+                then.status(200).body("reached the app");
+            });
+            let options = AdapterOptions {
+                host: app_server.host(),
+                port: app_server.port().to_string(),
+                readiness_check_port: app_server.port().to_string(),
+                readiness_check_path: "/".to_string(),
+                base_path: Some("/prod".to_string()),
+                ..Default::default()
+            };
+            let adapter = Adapter::new(&options).expect("Failed to create adapter");
+            let response = adapter
+                .fetch_response(apigw_v2_request(raw))
+                .await
+                .expect("a rejected path is an Ok 400 response");
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "path {raw:?} must be rejected"
+            );
+            app.assert_calls(0);
+        }
+    }
+
+    /// Unambiguous paths still reach the app as received, percent-encoded only where
+    /// a URL path requires it.
+    #[tokio::test]
+    async fn test_request_path_forwarded_without_normalization() {
+        // (path in the event, path the app must receive)
+        let cases = [
+            ("/public/index.html", "/public/index.html"),
+            (
+                "/public/.well-known/openid-configuration",
+                "/public/.well-known/openid-configuration",
+            ),
+            ("/public/...", "/public/..."),
+            ("/public/..foo", "/public/..foo"),
+            ("/public/%252e%252e/admin/users", "/public/%252e%252e/admin/users"),
+            ("/A\u{f1}o_1234", "/A%C3%B1o_1234"),
+            ("/with space", "/with%20space"),
+        ];
+        for (raw, expected) in cases {
+            let app_server = MockServer::start();
+            let route = app_server.mock(|when, then| {
+                when.path(expected);
+                then.status(200).body("OK");
+            });
+            let options = AdapterOptions {
+                host: app_server.host(),
+                port: app_server.port().to_string(),
+                readiness_check_port: app_server.port().to_string(),
+                readiness_check_path: "/".to_string(),
+                ..Default::default()
+            };
+            let adapter = Adapter::new(&options).expect("Failed to create adapter");
+            let response = adapter
+                .fetch_response(apigw_v2_request(raw))
+                .await
+                .unwrap_or_else(|e| panic!("request for {raw:?} failed: {e}"));
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{raw:?} should reach the app as {expected:?}"
+            );
+            route.assert();
+        }
+    }
+
+    #[test]
+    fn test_percent_decode_lenient() {
+        assert_eq!(percent_decode_lenient("/%2e%2E/%5c"), b"/../\\");
+        assert_eq!(percent_decode_lenient("/A%C3%B1o"), "/A\u{f1}o".as_bytes());
+        // Malformed escapes stay literal instead of failing.
+        assert_eq!(percent_decode_lenient("/a%"), b"/a%");
+        assert_eq!(percent_decode_lenient("/a%2"), b"/a%2");
+        assert_eq!(percent_decode_lenient("/a%zz"), b"/a%zz");
+        assert_eq!(percent_decode_lenient("/a%%2e"), b"/a%.");
+        // Non-UTF-8 once decoded is fine: the result is bytes.
+        assert_eq!(percent_decode_lenient("/a%ff"), b"/a\xff");
+    }
+
+    #[test]
+    fn test_has_ambiguous_path_segment() {
+        for ambiguous in [
+            "..",
+            "/public/..",
+            "/public/../admin/users",
+            "/public/./admin/users",
+            "/public/%2e%2e/admin/users",
+            "/public/%2E%2e/admin/users",
+            "/public/.%2e/admin/users",
+            "/public/%2e./admin/users",
+            "/public/%2e/admin/users",
+            "/public/..\\admin/users",
+            "/public/..%5cadmin/users",
+            "/public/..%5Cadmin/users",
+            "/files\\name",
+            "/public/..%2fadmin/users",
+            "/public/..;x=1/admin/users",
+            "/public/..;x=%ff/admin/users",
+            "/public/.%0a./admin/users",
+            "/public/.\t./admin/users",
+        ] {
+            assert!(has_ambiguous_path_segment(ambiguous), "{ambiguous:?} must be ambiguous");
+        }
+        for unambiguous in [
+            "",
+            "/",
+            "//",
+            "/admin/users",
+            "/public/index.html",
+            "/public/...",
+            "/public/..foo",
+            "/public/.well-known/openid-configuration",
+            "/public/%252e%252e/admin/users", // decodes once to the literal `%2e%2e`
+            "/public/%255c",                  // decodes once to the literal `%5c`
+            "/reports/100%",
+            "/a%zz",
+            "/A%C3%B1o_1234",
+            "/snapstart/after;x=%ff",
+        ] {
+            assert!(
+                !has_ambiguous_path_segment(unambiguous),
+                "{unambiguous:?} must not be ambiguous"
+            );
+        }
+    }
+
+    /// The path `fetch_response` would send for `path`.
+    fn outbound_path(path: &str) -> String {
+        let mut u: Url = "http://127.0.0.1:8080".parse().unwrap();
+        u.set_path(path);
+        u.path().to_string()
+    }
+
+    #[test]
+    fn test_set_path_only_encoded() {
+        for kept in [
+            "",
+            "/",
+            "snapstart/after",
+            "//a//b",
+            "/A\u{f1}o_1234",
+            "/caf%C3%A9",
+            "/with space",
+            "/quote\"d",
+            "/q?x",
+            "/frag#x",
+            "/reports/100%",
+            "/a%zz",
+            "/a%%22",
+            "%2fadmin",
+            "/public/%252e%252e/admin/users",
+        ] {
+            let out = outbound_path(kept);
+            assert!(set_path_only_encoded(kept, &out), "{kept:?} -> {out:?} is only encoded");
+        }
+        for rewritten in [
+            "/public/../admin/users",
+            "/public/%2e%2e/admin/users",
+            "/public/..\\admin/users",
+            "\\admin",
+            "/a/./b",
+            "/a/.",
+            "/ad\nmin",
+            "/ad\tmin",
+            "/ad\rmin",
+        ] {
+            let out = outbound_path(rewritten);
+            assert!(
+                !set_path_only_encoded(rewritten, &out),
+                "{rewritten:?} -> {out:?} is a rewrite"
+            );
         }
     }
 
